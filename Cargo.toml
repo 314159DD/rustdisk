@@ -1,0 +1,38 @@
+[package]
+name = "rustdisk"
+version = "0.1.0"
+edition = "2021"
+description = "Shows what fills your disk on Windows. Knows git worktrees, node_modules and build folders. No network, no telemetry."
+license = "MIT"
+repository = "https://github.com/314159DD/rustdisk"
+
+[[bin]]
+name = "rustdisk"
+path = "src/gui.rs"
+
+[[bin]]
+name = "rustdisk-cli"
+path = "src/cli.rs"
+
+[dependencies]
+crossterm = "0.28"
+rayon = "1.10"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_System_LibraryLoader",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[build-dependencies]
+winresource = "0.1"
