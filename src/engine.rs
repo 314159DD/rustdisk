@@ -82,7 +82,32 @@ pub fn is_linked_worktree(dir: &Path) -> bool {
     }
 }
 
-pub fn scan(path: &Path, name: String, inside: bool, c: &Counters, hogs: &Mutex<Vec<Hog>>) -> Node {
+/// Was im Elternordner liegt. Nur daneben zählt ein Ordner als Build-Müll.
+#[derive(Clone, Copy, Default)]
+pub struct Marks {
+    pub node: bool,  // package.json
+    pub cargo: bool, // Cargo.toml
+    pub py: bool,    // pyproject.toml, requirements*.txt, setup.py, Pipfile, *.py, *.ipynb
+}
+
+/// Orte, an denen installierte Programme liegen: dort ist nichts Build-Müll.
+/// AppData, Program Files, ProgramData, Windows und Punkt-Ordner direkt im Benutzerordner
+/// (.vscode, .cargo, .local und ähnliche). Globale npm-Pakete und pipx-Werkzeuge liegen genau dort.
+pub fn installed_location(p: &Path) -> bool {
+    let parts: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if parts.iter().any(|s| matches!(s.as_str(), "appdata" | "program files" | "program files (x86)" | "programdata" | "windows" | "$recycle.bin")) {
+        return true;
+    }
+    parts.len() >= 3 && parts[0] == "users" && parts[2].starts_with('.')
+}
+
+pub fn scan(path: &Path, name: String, inside: bool, par: Marks, c: &Counters, hogs: &Mutex<Vec<Hog>>) -> Node {
     let mut node = Node { name, size: 0, files: 0, is_dir: true, tag: Tag::None, children: Vec::new() };
     let rd = match fs::read_dir(path) {
         Ok(rd) => rd,
@@ -94,6 +119,7 @@ pub fn scan(path: &Path, name: String, inside: bool, c: &Counters, hogs: &Mutex<
     let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
     let (mut small_size, mut small_count) = (0u64, 0u64);
     let (mut git_file, mut git_dir, mut cachedir, mut pyvenv) = (false, false, false, false);
+    let mut own = Marks::default();
 
     for e in rd.flatten() {
         let ft = match e.file_type() {
@@ -115,6 +141,10 @@ pub fn scan(path: &Path, name: String, inside: bool, c: &Counters, hogs: &Mutex<
                 ".git" => git_file = true,
                 "CACHEDIR.TAG" | ".rustc_info.json" => cachedir = true,
                 "pyvenv.cfg" => pyvenv = true,
+                "package.json" => own.node = true,
+                "Cargo.toml" => own.cargo = true,
+                "pyproject.toml" | "setup.py" | "setup.cfg" | "Pipfile" => own.py = true,
+                f if f.ends_with(".py") || f.ends_with(".ipynb") || (f.starts_with("requirements") && f.ends_with(".txt")) => own.py = true,
                 _ => {}
             }
             let len = e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -133,11 +163,17 @@ pub fn scan(path: &Path, name: String, inside: bool, c: &Counters, hogs: &Mutex<
 
     if !inside {
         let lower = node.name.to_lowercase();
-        node.tag = match lower.as_str() {
-            "node_modules" => Tag::NodeModules,
-            "target" if cachedir => Tag::RustTarget,
-            ".venv" | "venv" | "env" if pyvenv => Tag::Venv,
-            ".next" | ".nuxt" | ".turbo" | ".parcel-cache" => Tag::BuildCache,
+        // Build-Müll nur neben der Projektdatei, die ihn wieder erzeugen kann,
+        // und nie dort, wo installierte Programme liegen.
+        let junk = match lower.as_str() {
+            "node_modules" if par.node => Tag::NodeModules,
+            "target" if cachedir && par.cargo => Tag::RustTarget,
+            ".venv" | "venv" | "env" if pyvenv && par.py => Tag::Venv,
+            ".next" | ".nuxt" | ".turbo" | ".parcel-cache" if par.node => Tag::BuildCache,
+            _ => Tag::None,
+        };
+        node.tag = match junk {
+            t if t != Tag::None && !installed_location(path) => t,
             _ if git_file && is_linked_worktree(path) => Tag::Worktree,
             _ if git_dir => Tag::Repo,
             _ => Tag::None,
@@ -147,7 +183,7 @@ pub fn scan(path: &Path, name: String, inside: bool, c: &Counters, hogs: &Mutex<
 
     let dirs: Vec<Node> = subdirs
         .into_par_iter()
-        .map(|(p, n)| scan(&p, n, child_inside, c, hogs))
+        .map(|(p, n)| scan(&p, n, child_inside, own, c, hogs))
         .collect();
     for d in dirs {
         node.size += d.size;
@@ -174,7 +210,7 @@ pub fn scan(path: &Path, name: String, inside: bool, c: &Counters, hogs: &Mutex<
 
 pub fn run_scan(root: &Path, c: &Counters) -> (Node, Vec<Hog>) {
     let hogs = Mutex::new(Vec::new());
-    let node = scan(root, root.to_string_lossy().into_owned(), false, c, &hogs);
+    let node = scan(root, root.to_string_lossy().into_owned(), false, Marks::default(), c, &hogs);
     let mut hogs = hogs.into_inner().unwrap();
     hogs.sort_unstable_by(|a, b| b.size.cmp(&a.size));
     (node, hogs)
@@ -454,7 +490,8 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("rustdisk-test-{}-{}", name, std::process::id()));
+        // Nicht im Temp-Ordner: der liegt unter AppData und gilt als Ort für installierte Programme.
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("rustdisk-test-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
@@ -465,6 +502,16 @@ mod tests {
         let t = tmp("scan");
         fs::create_dir_all(t.join("proj/.git")).unwrap();
         fs::create_dir_all(t.join("proj/node_modules/a/node_modules")).unwrap();
+        fs::write(t.join("proj/package.json"), "{}").unwrap();
+        // Wie ein global installiertes Paket: kein package.json daneben, also kein Build-Müll.
+        fs::create_dir_all(t.join("global/node_modules/tool")).unwrap();
+        fs::write(t.join("global/node_modules/tool/cli.js"), vec![0u8; 500]).unwrap();
+        // venv ohne Projekt daneben (pipx-artig) und eins im Projekt
+        fs::create_dir_all(t.join("tools/venv")).unwrap();
+        fs::write(t.join("tools/venv/pyvenv.cfg"), "x").unwrap();
+        fs::create_dir_all(t.join("proj/.venv")).unwrap();
+        fs::write(t.join("proj/.venv/pyvenv.cfg"), "x").unwrap();
+        fs::write(t.join("proj/requirements.txt"), "x").unwrap();
         fs::write(t.join("proj/node_modules/a/x.bin"), vec![0u8; 3000]).unwrap();
         fs::create_dir_all(t.join("wt")).unwrap();
         fs::write(t.join("wt/.git"), "gitdir: C:/x/proj/.git/worktrees/wt\n").unwrap();
@@ -476,10 +523,12 @@ mod tests {
         let (root, hogs) = run_scan(&t, &c);
         assert_eq!(root.children[0].name, "wt");
         assert!(root.children[0].tag == Tag::Worktree);
-        assert_eq!(root.size, (2 << 20) + 3000 + 36 + 28);
+        assert_eq!(root.size, (2 << 20) + 3000 + 36 + 28 + 2 + 500 + 1 + 1 + 1);
         let tags: Vec<&str> = hogs.iter().map(|h| h.tag.label()).collect();
         assert_eq!(tags.iter().filter(|t| **t == "WORKTREE").count(), 1, "submodule must not count as worktree");
-        assert_eq!(tags.iter().filter(|t| **t == "node_modules").count(), 1, "nested node_modules listed once");
+        assert_eq!(tags.iter().filter(|t| **t == "node_modules").count(), 1, "only the project's node_modules, once");
+        assert_eq!(tags.iter().filter(|t| **t == "venv").count(), 1, "only the venv beside a project file");
+        assert!(!hogs.iter().any(|h| h.path.starts_with(t.join("global")) || h.path.starts_with(t.join("tools"))));
         assert_eq!(tags.iter().filter(|t| **t == "PROJEKT").count(), 1);
         assert_eq!(main_gitdir(&t.join("wt")).unwrap(), PathBuf::from("C:/x/proj/.git"));
 
@@ -518,6 +567,23 @@ mod tests {
         assert!(!victim.exists());
         assert!(keep.join("inner/data.txt").exists(), "target of junction must survive");
         fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn installed_locations_are_never_junk() {
+        for p in [
+            "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules",
+            "C:\\Users\\dev\\AppData\\Roaming\\fnm\\node-versions\\v24\\installation\\node_modules",
+            "C:\\Program Files\\nodejs\\node_modules",
+            "C:\\Users\\dev\\.vscode\\extensions\\x\\node_modules",
+            "C:\\Users\\dev\\.local\\pipx\\venvs\\tool",
+            "D:\\ProgramData\\x\\node_modules",
+        ] {
+            assert!(installed_location(Path::new(p)), "{p}");
+        }
+        for p in ["C:\\code\\shop\\node_modules", "C:\\Users\\dev\\code\\shop\\node_modules", "D:\\work\\api\\.venv"] {
+            assert!(!installed_location(Path::new(p)), "{p}");
+        }
     }
 
     #[test]

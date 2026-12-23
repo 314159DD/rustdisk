@@ -1,6 +1,6 @@
 [package]
 name = "rustdisk"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Shows what fills your disk on Windows. Knows git worktrees, node_modules and build folders. No network, no telemetry."
 license = "MIT"

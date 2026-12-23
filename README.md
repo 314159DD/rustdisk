@@ -36,7 +36,7 @@ Coding agents and parallel branches leave copies behind: a worktree per task, a 
 - **Tile map.** The area of a tile is its size, two levels deep. Click a tile to go into it.
 - **Worktree finder.** Every linked git worktree, grouped by repository, newest commit first, with branch, last commit date and whether it has uncommitted changes.
 - **Keep the newest.** One click ticks everything except the newest one, three or five. Worktrees with uncommitted changes are left out, you tick those yourself.
-- **Build junk.** `node_modules`, Python venvs, Rust `target` folders and caches such as `.next`, listed with their size.
+- **Build junk.** `node_modules`, Python venvs, Rust `target` folders and caches such as `.next`, listed with their size. Only inside projects: a folder counts when the file that can rebuild it sits next to it (`package.json`, `Cargo.toml`, a Python project file). Anything under `AppData`, `Program Files` or a dot folder in your user profile is never listed, because that is where globally installed tools live.
 - **Progress you can read.** A bar with percent and time left while scanning and while deleting.
 - **Small.** One native exe, nothing to install, zero network calls.
 
