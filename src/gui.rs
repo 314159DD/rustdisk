@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod engine;
+mod shell;
 use engine::*;
 
 /// Text mit Platzhaltern in der Sprache der Oberfläche.
@@ -67,7 +68,7 @@ enum Tab {
     Junk,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Act {
     Drive(usize),
     Tab(Tab),
@@ -108,6 +109,15 @@ struct DelItem {
     files: u64,
     tag: Tag,
 }
+
+// Einträge im Kontextmenü. Nummern ab shell::SHELL_FIRST gehören der Shell.
+const M_OPEN: u32 = 1;
+const M_REVEAL: u32 = 2;
+const M_TERMINAL: u32 = 3;
+const M_COPY_PATH: u32 = 4;
+const M_COPY_INFO: u32 = 5;
+const M_DELETE: u32 = 6;
+const M_PROPS: u32 = 7;
 
 struct Modal {
     items: Vec<DelItem>,
@@ -150,6 +160,8 @@ struct Gui {
     del_out: Arc<Mutex<Option<Vec<(DelItem, u64)>>>>,
     msg: String,
     demo: bool,
+    /// Eintrag, dessen Kontextmenü gerade offen ist.
+    ctx: Option<Act>,
 }
 
 static APP: AtomicPtr<Gui> = AtomicPtr::new(null_mut());
@@ -437,11 +449,7 @@ impl Gui {
                 self.ask(items);
             }
             Act::DeleteSel => {
-                let item = self.root.as_ref().filter(|_| !self.sel.is_empty()).map(|root| {
-                    let ch = node_at(root, &self.sel);
-                    DelItem { path: path_of(&self.root_path, root, &self.sel), size: ch.size, files: ch.files, tag: ch.tag }
-                });
-                match item {
+                match self.item_at(&self.sel) {
                     Some(item) => self.ask(vec![item]),
                     None => self.msg = t("Erst links einen Ordner oder eine Datei anklicken.", "Click a folder or file on the left first.").into(),
                 }
@@ -463,6 +471,64 @@ impl Gui {
                 self.msg = t("Abgebrochen.", "Cancelled.").into();
             }
         }
+    }
+
+    fn item_at(&self, idx: &[usize]) -> Option<DelItem> {
+        let root = self.root.as_ref().filter(|_| !idx.is_empty())?;
+        let n = node_at(root, idx);
+        Some(DelItem { path: path_of(&self.root_path, root, idx), size: n.size, files: n.files, tag: n.tag })
+    }
+
+    /// Eintrag unter einer klickbaren Fläche, für das Kontextmenü.
+    fn item_of(&self, a: &Act) -> Option<DelItem> {
+        match a {
+            Act::Row(idx) | Act::Box(idx) => self.item_at(idx),
+            Act::WtToggle(i) => self.wts.get(*i).map(|w| DelItem { path: w.path.clone(), size: w.size, files: w.files, tag: Tag::Worktree }),
+            Act::JunkToggle(i) => self.hogs.get(*i).map(|h| DelItem { path: h.path.clone(), size: h.size, files: h.files, tag: h.tag }),
+            _ => None,
+        }
+    }
+
+    /// Führt einen eigenen Menüeintrag oder sein Tastenkürzel aus.
+    fn command(&mut self, id: u32, item: DelItem) {
+        let copy = matches!(id, M_COPY_PATH | M_COPY_INFO);
+        if id == M_DELETE {
+            self.ask(vec![item]);
+            return;
+        }
+        if item.tag == Tag::Small && id != M_COPY_INFO {
+            self.msg = t("Das ist eine Sammelzeile, keine einzelne Datei.", "That is a summary row, not a single file.").into();
+            return;
+        }
+        if self.demo && !copy {
+            self.msg = t("Demo-Daten: diesen Eintrag gibt es nicht.", "Demo data: this entry does not exist.").into();
+            return;
+        }
+        let p = item.path.as_path();
+        let ok = match id {
+            M_OPEN => shell::open(self.hwnd, p),
+            M_REVEAL => shell::reveal(p),
+            M_TERMINAL => shell::terminal(self.hwnd, if p.is_dir() { p } else { p.parent().unwrap_or(p) }),
+            M_COPY_PATH => shell::copy_text(self.hwnd, &p.to_string_lossy()),
+            M_COPY_INFO => shell::copy_text(self.hwnd, &format!("{}\t{}", p.file_name().unwrap_or_default().to_string_lossy(), human(item.size))),
+            _ => shell::properties(self.hwnd, p),
+        };
+        self.msg = match (ok, copy) {
+            (true, true) => t("Kopiert.", "Copied.").into(),
+            (true, false) => String::new(),
+            (false, _) => tf!("Hat nicht geklappt: {}", "That did not work: {}", p.display()),
+        };
+    }
+
+    /// Geöffneter Ordner, dessen Inhalt im Baum hinterlegt wird.
+    fn branch(&self) -> Vec<usize> {
+        let mut b = self.sel.clone();
+        if let Some(root) = self.root.as_ref() {
+            if !self.expanded.contains(&path_of(&self.root_path, root, &b)) {
+                b.pop();
+            }
+        }
+        b
     }
 
     /// Sichtbare Zeilen des Verzeichnisbaums: Indexpfad und Tiefe.
@@ -612,6 +678,16 @@ impl Dc {
             SelectObject(self.hdc, of);
         }
     }
+    fn text_w(&self, s: &str, f: HFONT) -> i32 {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let mut size: SIZE = std::mem::zeroed();
+            let of = SelectObject(self.hdc, f);
+            GetTextExtentPoint32W(self.hdc, t.as_ptr(), t.len() as i32, &mut size);
+            SelectObject(self.hdc, of);
+            size.cx
+        }
+    }
     fn frame(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
         unsafe {
             let b = CreateSolidBrush(rgb(c));
@@ -682,6 +758,15 @@ fn box_color(t: Tag, is_dir: bool) -> u32 {
         Tag::None => if is_dir { 0x2B3A8C } else { 0x3C4560 },
         _ => 0x8A6332,
     }
+}
+
+/// Farbe zwischen a und b.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let f = |s: u32| {
+        let (x, y) = (((a >> s) & 0xFF) as f32, ((b >> s) & 0xFF) as f32);
+        ((x + (y - x) * t) as u32) << s
+    };
+    f(16) | f(8) | f(0)
 }
 
 fn lighten(c: u32, t: f32) -> u32 {
@@ -849,39 +934,53 @@ fn paint(g: &mut Gui, win: HDC) {
             let rows = g.flat();
             let start = (g.scroll / rowh).max(0) as usize;
             let end = rows.len().min(start + ((y1 - y0) / rowh) as usize + 2);
+            let branch = g.branch();
+            let tint = mix(PAPER, BRAND, 0.28);
+            // Spalten von rechts: Größe, Balken, Etikett. Der Name bekommt den Rest.
+            let (size_w, bar_w) = (p(76), p(54));
+            let size_x = lw - p(14) - size_w;
+            let bar_x = size_x - p(8) - bar_w;
+            // Sehr tiefe Bäume rücken enger ein, damit Platz für die Namen bleibt.
+            let deepest = rows.iter().map(|r| r.1).max().unwrap_or(0) as i32;
+            let step = p(20).min((bar_x - p(180)) / (deepest + 1)).max(p(8));
+            let indent = |k: usize| p(14) + k as i32 * step;
             for (off, (idx, depth)) in rows[start.min(end)..end].iter().enumerate() {
                 let i = start.min(end) + off;
                 let yy = y0 - g.scroll + i as i32 * rowh;
                 let ch = node_at(root, idx);
                 let parent = node_at(root, &idx[..idx.len() - 1]);
                 let hov = d.over(0, yy, lw, rowh) && d.mouse.y >= y0 && d.mouse.y < y1;
+                let inside = !branch.is_empty() && idx.len() > branch.len() && idx.starts_with(&branch);
+                if inside {
+                    d.fill(0, yy, lw, rowh, tint);
+                }
                 if *idx == g.sel {
                     d.rr(p(6), yy, lw - p(12), rowh, p(8), SURF2, Some(GLOW));
                 } else if hov {
-                    d.rr(p(6), yy, lw - p(12), rowh, p(8), 0x12151C, None);
+                    d.rr(p(6), yy, lw - p(12), rowh, p(8), if inside { SURF2 } else { SURF }, None);
+                }
+                // Führungslinien: eine je Ebene, die des geöffneten Ordners leuchtet.
+                for k in 0..*depth {
+                    let lit = inside && k + 1 == branch.len();
+                    d.fill(indent(k) + p(5), yy, if lit { p(2) } else { 1 }, rowh, if lit { GLOW } else { mix(LINE, MUTED, 0.3) });
                 }
                 let col = tag_color(ch.tag);
-                d.text(&human(ch.size), p(10), yy, p(80), rowh, INK, fbd, DT_RIGHT);
-                let bw = p(54);
-                d.fill(p(100), yy + rowh / 2 - p(3), bw, p(6), LINE);
-                let part = if parent.size > 0 { (ch.size as f64 / parent.size as f64 * bw as f64) as i32 } else { 0 };
-                d.fill(p(100), yy + rowh / 2 - p(3), part.max(1), p(6), if ch.tag == Tag::None || ch.tag == Tag::Small { GLOW } else { col });
-                let ix = p(168) + *depth as i32 * p(16);
+                d.text(&human(ch.size), size_x, yy, size_w, rowh, INK, fbd, DT_RIGHT);
+                d.fill(bar_x, yy + rowh / 2 - p(3), bar_w, p(6), LINE);
+                let part = if parent.size > 0 { (ch.size as f64 / parent.size as f64 * bar_w as f64) as i32 } else { 0 };
+                d.fill(bar_x, yy + rowh / 2 - p(3), part.max(1), p(6), if ch.tag == Tag::None || ch.tag == Tag::Small { GLOW } else { col });
+                let ix = indent(*depth);
                 let can_open = ch.is_dir && !ch.children.is_empty();
+                let open = can_open && g.expanded.contains(&path_of(&g.root_path, root, idx));
                 if can_open {
-                    let mut pth = g.root_path.clone();
-                    let mut n = root;
-                    for &k in idx.iter() {
-                        n = &n.children[k];
-                        pth.push(&n.name);
-                    }
-                    d.tri(ix + p(5), yy + rowh / 2, g.expanded.contains(&pth), if hov { INK } else { MUTED });
+                    d.tri(ix + p(5), yy + rowh / 2, open, if hov || open { INK } else { MUTED });
                 }
-                let tagw = if ch.tag.label().is_empty() { 0 } else { p(96) };
-                d.text(&ch.name, ix + p(16), yy, lw - ix - p(28) - tagw, rowh, if ch.tag == Tag::Small { MUTED } else { INK }, fnm, DT_LEFT | DT_END_ELLIPSIS);
-                if tagw > 0 {
-                    d.text(ch.tag.label(), lw - p(12) - tagw, yy, tagw, rowh, col, fs, DT_RIGHT);
-                }
+                let label = ch.tag.label();
+                let tag_w = if label.is_empty() { 0 } else { d.text_w(label, fs) };
+                let tag_x = bar_x - p(12) - tag_w;
+                let name_x = ix + p(18);
+                d.text(&ch.name, name_x, yy, tag_x - p(8) - name_x, rowh, if ch.tag == Tag::Small { MUTED } else { INK }, if open { fbd } else { fnm }, DT_LEFT | DT_END_ELLIPSIS);
+                d.text(label, tag_x, yy, tag_w + p(2), rowh, col, fs, DT_LEFT);
                 let top = yy.max(y0);
                 d.hit(0, top, lw, (yy + rowh).min(y1) - top, Act::Row(idx.clone()));
             }
@@ -939,7 +1038,7 @@ fn paint(g: &mut Gui, win: HDC) {
                             }
                             let mut idx2 = idx.clone();
                             idx2.push(j);
-                            if idx2 == g.sel {
+                            if idx2 == g.sel || g.ctx == Some(Act::Box(idx2.clone())) {
                                 d.frame(cx, cy, cw - 1, chh - 1, INK);
                             }
                             if hov2 {
@@ -962,7 +1061,7 @@ fn paint(g: &mut Gui, win: HDC) {
                         }
                         d.hit(bx, by, bw, bh, Act::Box(idx.clone()));
                     }
-                    if idx == g.sel {
+                    if idx == g.sel || g.ctx == Some(Act::Box(idx.clone())) {
                         d.frame(bx, by, bw - 1, bh - 1, INK);
                     }
                 }
@@ -1011,7 +1110,7 @@ fn paint(g: &mut Gui, win: HDC) {
                 for (pos, &i) in idxs.iter().enumerate() {
                     let wt = &g.wts[i];
                     if vis(y, rowh) {
-                        let hov = d.over(0, y, w, rowh) && d.mouse.y >= y0 && d.mouse.y < y1;
+                        let hov = (d.over(0, y, w, rowh) && d.mouse.y >= y0 && d.mouse.y < y1) || g.ctx == Some(Act::WtToggle(i));
                         if wt.checked {
                             d.rr(p(10), y, w - p(20), rowh, p(8), 0x2A1B1E, Some(REDBG));
                         } else if hov {
@@ -1058,7 +1157,7 @@ fn paint(g: &mut Gui, win: HDC) {
                     let hg = &g.hogs[hi];
                     if vis(y, rowh) {
                         let on = g.junk_checked.contains(&hg.path);
-                        let hov = d.over(0, y, w, rowh) && d.mouse.y >= y0 && d.mouse.y < y1;
+                        let hov = (d.over(0, y, w, rowh) && d.mouse.y >= y0 && d.mouse.y < y1) || g.ctx == Some(Act::JunkToggle(hi));
                         if on {
                             d.rr(p(10), y, w - p(20), rowh, p(8), 0x2A1B1E, Some(REDBG));
                         } else if hov {
@@ -1299,6 +1398,81 @@ fn tick(g: &mut Gui) -> bool {
     dirty
 }
 
+/// Rechtsklick oder Menütaste. at: Bildschirmposition, None bei Aufruf über die Tastatur.
+fn context_menu(hwnd: HWND, at: Option<POINT>) {
+    let g = app();
+    if g.modal.is_some() || g.scanning {
+        return;
+    }
+    unsafe {
+        let hit = match at {
+            Some(mut c) => {
+                ScreenToClient(hwnd, &mut c);
+                g.hits.iter().rev().find(|(r, _)| c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom)
+            }
+            None => g.hits.iter().find(|(_, a)| *a == Act::Row(g.sel.clone())),
+        };
+        let Some((rect, target)) = hit.cloned() else { return };
+        let Some(item) = g.item_of(&target) else { return };
+        let pos = at.unwrap_or_else(|| {
+            let mut c = POINT { x: rect.left + (40.0 * g.scale) as i32, y: rect.bottom };
+            ClientToScreen(hwnd, &mut c);
+            c
+        });
+        // Im Baum wählt der Rechtsklick aus, ohne auf- oder zuzuklappen. Kacheln werden nur umrandet,
+        // sonst spränge die Ansicht in den Ordner.
+        let in_tree = if let Act::Row(idx) = &target {
+            g.sel = idx.clone();
+            true
+        } else {
+            false
+        };
+        g.ctx = Some(target);
+        InvalidateRect(hwnd, null(), 0);
+
+        let real = item.tag != Tag::Small;
+        let deletable = real && item.path != g.root_path && !protected(&item.path);
+        let is_file = item.path.is_file();
+        let menu = CreatePopupMenu();
+        // Kürzel gelten der Auswahl im Baum, deshalb stehen sie nur dort.
+        let add = |id: u32, label: &str, key: &str, on: bool| {
+            let text = if in_tree && !key.is_empty() { format!("{label}\t{key}") } else { label.to_string() };
+            AppendMenuW(menu, MF_STRING | if on { 0 } else { MF_GRAYED }, id as usize, w16(&text).as_ptr());
+        };
+        let line = || {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        };
+        add(M_OPEN, t("Öffnen", "Open"), if is_file { t("Eingabe", "Enter") } else { "" }, real);
+        add(M_REVEAL, t("Im Explorer anzeigen", "Show in Explorer"), "", real);
+        add(M_TERMINAL, t("Terminal hier öffnen", "Open terminal here"), "", real);
+        line();
+        add(M_COPY_PATH, t("Pfad kopieren", "Copy path"), t("Strg+C", "Ctrl+C"), real);
+        add(M_COPY_INFO, t("Name und Größe kopieren", "Copy name and size"), "", true);
+        line();
+        add(M_DELETE, t("Endgültig löschen …", "Delete permanently…"), t("Entf", "Del"), deletable);
+        line();
+        let more = shell::ShellMenu::new(hwnd, &item.path);
+        AppendMenuW(menu, MF_POPUP | if real && !g.demo { 0 } else { MF_GRAYED }, more.popup as usize, w16(t("Weitere Windows-Optionen", "More Windows options")).as_ptr());
+        add(M_PROPS, t("Eigenschaften", "Properties"), t("Alt+Eingabe", "Alt+Enter"), real);
+        SetMenuDefaultItem(menu, M_OPEN, 0);
+
+        SetForegroundWindow(hwnd);
+        // Läuft bis das Menü zu ist, das Fenster zeichnet währenddessen weiter.
+        let id = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pos.x, pos.y, hwnd, null()) as u32;
+        let g = app();
+        g.ctx = None;
+        if id >= shell::SHELL_FIRST {
+            if !more.invoke(id) {
+                g.msg = tf!("Hat nicht geklappt: {}", "That did not work: {}", item.path.display());
+            }
+        } else if id != 0 {
+            g.command(id, item);
+        }
+        DestroyMenu(menu);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if APP.load(Ordering::Relaxed).is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1367,6 +1541,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_CONTEXTMENU => {
+            let at = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            context_menu(hwnd, (lp != -1).then_some(at));
+            0
+        }
+        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => shell::menu_msg(msg, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
+        // Alt+Eingabe: Eigenschaften. WM_SYSCHAR schlucken, sonst piept Windows.
+        WM_SYSKEYDOWN if wp as u16 == VK_RETURN => {
+            if g.modal.is_none() && g.tab == Tab::Folders && !g.scanning {
+                if let Some(item) = g.item_at(&g.sel) {
+                    g.command(M_PROPS, item);
+                }
+            }
+            redraw();
+            0
+        }
+        WM_SYSCHAR if wp as u16 == VK_RETURN => 0,
         WM_KEYDOWN => {
             let k = wp as u16;
             if g.modal.is_some() {
@@ -1390,9 +1581,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             g.scroll_to_sel();
                         }
                     }
-                    VK_RETURN => {
-                        let s = g.sel.clone();
-                        g.select(s, true);
+                    VK_RETURN => match g.item_at(&g.sel) {
+                        // lp-Bit 30: Taste wird gehalten. Eine Datei öffnet dann nicht mehrfach.
+                        Some(item) if item.path.is_file() => {
+                            if lp & (1 << 30) == 0 {
+                                g.command(M_OPEN, item);
+                            }
+                        }
+                        _ => {
+                            let s = g.sel.clone();
+                            g.select(s, true);
+                        }
+                    },
+                    VK_C if GetKeyState(VK_CONTROL as i32) < 0 => {
+                        if let Some(item) = g.item_at(&g.sel) {
+                            g.command(M_COPY_PATH, item);
+                        }
                     }
                     VK_RIGHT => {
                         let s = g.sel.clone();
@@ -1429,6 +1633,7 @@ fn main() {
     }));
     unsafe {
         init_lang();
+        shell::init();
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(null());
         let class = w16("rustdisk");
@@ -1485,6 +1690,7 @@ fn main() {
             del_out: Arc::new(Mutex::new(None)),
             msg: String::new(),
             demo: false,
+            ctx: None,
         });
         let g = Box::leak(gui);
         g.make_fonts();

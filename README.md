@@ -32,7 +32,8 @@ Coding agents and parallel branches leave copies behind: a worktree per task, a 
 
 ## Features
 
-- **Folder tree.** Biggest first. Click a folder to unfold it.
+- **Folder tree.** Biggest first. Click a folder to unfold it. Guide lines and a tinted background show which folder you are in.
+- **Right-click menu.** Open, show in Explorer, open a terminal, copy the path, delete, properties. The full Windows menu sits one level down. Works in the tree, the tile map and both lists.
 - **Tile map.** The area of a tile is its size, two levels deep. Click a tile to go into it.
 - **Worktree finder.** Every linked git worktree, grouped by repository, newest commit first, with branch, last commit date and whether it has uncommitted changes.
 - **Keep the newest.** One click ticks everything except the newest one, three or five. Worktrees with uncommitted changes are left out, you tick those yourself.
@@ -63,9 +64,13 @@ rustdisk.exe C:\code
 | --- | --- |
 | `Up` / `Down` | Move through the tree |
 | `Right` / `Enter` | Unfold a folder |
+| `Enter` | Open a file |
 | `Left` | Fold it, or go to the parent |
 | `Backspace` | Tile map one level up |
 | `Del` | Delete the selected entry |
+| `Ctrl+C` | Copy the path |
+| `Alt+Enter` | Windows properties |
+| `Menu` / `Shift+F10` | Right-click menu |
 | `F5` | Scan again |
 
 ## Deleting
