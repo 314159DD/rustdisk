@@ -9,9 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/314159DD/rustdisk/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.0-8FA2FF?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/314159DD/rustdisk/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.0-8FA2FF?style=flat-square" alt="Release"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2B3A8C?style=flat-square" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/exe-570%20KB-2B3A8C?style=flat-square" alt="570 KB">
+  <img src="https://img.shields.io/badge/exe-590%20KB-2B3A8C?style=flat-square" alt="590 KB">
   <img src="https://img.shields.io/badge/built%20with-Rust-2B3A8C?style=flat-square" alt="Built with Rust">
   <img src="https://img.shields.io/badge/runtime-none-1A1E27?style=flat-square" alt="No runtime">
   <img src="https://img.shields.io/badge/network-none-1A1E27?style=flat-square" alt="No network access">
